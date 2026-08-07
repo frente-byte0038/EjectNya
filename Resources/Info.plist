@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+    <key>CFBundleDevelopmentRegion</key><string>ja</string>
+    <key>CFBundleDisplayName</key><string>EjectNya</string>
+    <key>CFBundleExecutable</key><string>EjectNya</string>
+    <key>CFBundleGetInfoString</key><string>外部ドライブを安全に取り出すためのプロセス確認ツール</string>
+    <key>CFBundleIconFile</key><string>EjectNya.icns</string>
+    <key>CFBundleIdentifier</key><string>com.dev-nya.ejectnya</string>
+    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+    <key>CFBundleName</key><string>EjectNya</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>1.0.0</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
+    <key>LSMinimumSystemVersion</key><string>13.0</string>
+    <key>NSHumanReadableCopyright</key><string>Copyright © 2026 Hideaki Miyakawa. All rights reserved.</string>
+    <key>NSHighResolutionCapable</key><true/>
+</dict></plist>
