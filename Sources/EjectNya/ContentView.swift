@@ -1,14 +1,31 @@
 import AppKit
 import SwiftUI
+#if canImport(EjectNyaCore)
+import EjectNyaCore
+#endif
 
 @MainActor final class DriveModel: ObservableObject {
+    enum SearchStatus {
+        case idle, waiting, searching, cancelling
+    }
+
     @Published var volumes: [ExternalVolume] = []
     @Published var selectedID: String?
     @Published var holders: [VolumeProcess] = []
     @Published var message = ""
     @Published var loading = false
+    @Published var searchText = ""
+    @Published var includeHidden = false
+    @Published var includePackageContents = false
+    @Published var searchHits: [VolumeSearchService.Hit] = []
+    @Published var selectedHitID: String?
+    @Published var searchNote = ""
+    @Published var searchStatus: SearchStatus = .idle
     private var inspectedID: String?
     private var termAttempted: [Int32: ProcessIdentity] = [:]
+    private var searchSession = VolumeSearchSession()
+    private var debounceTask: Task<Void, Never>?
+    private var searchGeneration = 0
 
     var selected: ExternalVolume? { volumes.first { $0.id == selectedID } }
     var canUnmount: Bool { selectedID == inspectedID && holders.isEmpty }
@@ -23,12 +40,15 @@ import SwiftUI
         Task {
             defer { loading = false }
             do {
+                await cancelSearchAndWait()
                 volumes = try await Task.detached { try SystemServices.volumes() }.value
                 selectedID = volumes.contains { $0.id == selectedID } ? selectedID : volumes.first?.id
                 await inspect()
                 if volumes.isEmpty {
                     message = "取り外し可能な外部ローカルボリュームは検出されませんでした。"
+                    clearSearchHits()
                 }
+                scheduleSearch()
             } catch {
                 message = error.localizedDescription
             }
@@ -39,7 +59,12 @@ import SwiftUI
         selectedID = id
         holders = []
         inspectedID = nil
-        Task { await inspect() }
+        Task {
+            await cancelSearchAndWait()
+            clearSearchHits()
+            await inspect()
+            scheduleSearch()
+        }
     }
 
     func inspect() async {
@@ -90,15 +115,27 @@ import SwiftUI
     }
 
     func unmount() {
-        guard let selected, canUnmount else { return }
+        guard let selected else { return }
         loading = true
         Task {
             defer { loading = false }
+            let volume = selected
+            await cancelSearchAndWait()
+            guard selectedID == volume.id else { return }
+            await inspect()
+            guard canUnmount else {
+                message = holders.isEmpty
+                    ? "アンマウントできません。再検査してください。"
+                    : "利用プロセスがあるためアンマウントできません。"
+                return
+            }
             do {
-                let name = selected.name
-                try SystemServices.unmount(selected)
-                volumes.removeAll { $0.id == selected.id }
+                let name = volume.name
+                try SystemServices.unmount(volume)
+                volumes.removeAll { $0.id == volume.id }
                 termAttempted = [:]
+                searchText = ""
+                clearSearchHits()
                 selectedID = volumes.first?.id
                 await inspect()
                 message = "\(name) を安全にアンマウントしました。"
@@ -106,6 +143,139 @@ import SwiftUI
                 message = "アンマウントできません: \(error.localizedDescription)"
             }
         }
+    }
+
+    func scheduleSearch() {
+        debounceTask?.cancel()
+        let term = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard selected != nil, !term.isEmpty else {
+            debounceTask = nil
+            Task {
+                await cancelSearchAndWait()
+                clearSearchHits()
+            }
+            return
+        }
+        if searchStatus == .idle { searchStatus = .waiting }
+        debounceTask = Task { @MainActor in
+            do {
+                try await Task.sleep(for: .milliseconds(300))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            await startSearch()
+        }
+    }
+
+    func revealInFinder() {
+        guard let hit = searchHits.first(where: { $0.id == selectedHitID }) else { return }
+        guard FileManager.default.fileExists(atPath: hit.path) else {
+            searchNote = "ファイルが見つかりません。再検索してください。"
+            return
+        }
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: hit.path)])
+    }
+
+    private func startSearch() async {
+        let term = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let selected, !term.isEmpty else {
+            await cancelSearchAndWait()
+            clearSearchHits()
+            return
+        }
+        searchStatus = .searching
+        searchNote = "検索中…"
+        searchGeneration += 1
+        let generation = searchGeneration
+        let volumeID = selected.id
+        let query = VolumeSearchService.Query(
+            rootPath: selected.mountPath,
+            term: term,
+            includeHidden: includeHidden,
+            includePackageContents: includePackageContents
+        )
+        let result = await searchSession.run(query) { [weak self] snapshot in
+            Task { @MainActor in
+                self?.applySearchProgress(snapshot, generation: generation, volumeID: volumeID)
+            }
+        }
+        guard generation == searchGeneration, selectedID == volumeID else { return }
+        switch result {
+        case .success(let snapshot):
+            applySearchSnapshot(snapshot)
+        case .failure(let error):
+            searchStatus = .idle
+            if error is CancellationError { return }
+            searchHits = []
+            selectedHitID = nil
+            searchNote = "検索できません: \(error.localizedDescription)"
+        }
+    }
+
+    private func applySearchProgress(_ snapshot: VolumeSearchService.Snapshot, generation: Int, volumeID: String) {
+        guard generation == searchGeneration, selectedID == volumeID else { return }
+        if snapshot.rootMissing {
+            searchHits = []
+            selectedHitID = nil
+            return
+        }
+        searchHits = snapshot.hits
+        if snapshot.reachedLimit {
+            searchNote = searchSummary(snapshot)
+        } else if snapshot.hits.isEmpty {
+            searchNote = "検索中…"
+        } else {
+            searchNote = "\(snapshot.hits.count)件（走査中…）"
+        }
+    }
+
+    private func applySearchSnapshot(_ snapshot: VolumeSearchService.Snapshot) {
+        searchStatus = .idle
+        if snapshot.rootMissing {
+            searchHits = []
+            selectedHitID = nil
+            searchNote = "ドライブが切断されたため検索を終了しました。"
+            return
+        }
+        searchHits = snapshot.hits
+        if selectedHitID.map({ id in !snapshot.hits.contains { $0.id == id } }) == true {
+            selectedHitID = nil
+        }
+        searchNote = searchSummary(snapshot)
+    }
+
+    private func searchSummary(_ snapshot: VolumeSearchService.Snapshot) -> String {
+        var parts: [String] = []
+        if snapshot.reachedLimit {
+            parts.append("表示上限の\(VolumeSearchService.resultLimit)件に達しました。検索条件を絞ってください。")
+        } else if snapshot.hits.isEmpty {
+            parts.append("一致するファイルはありません。")
+        } else {
+            parts.append("\(snapshot.hits.count)件見つかりました。")
+        }
+        if snapshot.skippedUnreadable > 0 {
+            parts.append("読み取れないフォルダーを\(snapshot.skippedUnreadable)件スキップしました。")
+        }
+        return parts.joined(separator: " ")
+    }
+
+    private func cancelSearchAndWait() async {
+        debounceTask?.cancel()
+        debounceTask = nil
+        if searchStatus == .searching || searchStatus == .waiting {
+            searchStatus = .cancelling
+        }
+        searchGeneration += 1
+        await searchSession.cancelAndWait()
+        searchStatus = .idle
+    }
+
+    private func clearSearchHits() {
+        searchHits = []
+        selectedHitID = nil
+        searchNote = ""
+        searchStatus = .idle
     }
 
     private func pruneTermAttempts() {
@@ -163,7 +333,11 @@ struct ContentView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            HStack {
+            HStack(spacing: 8) {
+                CatSilhouette()
+                    .fill(.primary)
+                    .frame(width: 22, height: 22)
+                    .accessibilityHidden(true)
                 Text("EjectNya").font(.title2.bold())
                 Spacer()
                 Button("安全について") { sheet = .safety }
@@ -178,20 +352,32 @@ struct ContentView: View {
                         .foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                Picker("外部ボリューム", selection: Binding(get: { model.selectedID }, set: { model.select($0) })) {
-                    ForEach(model.volumes) { Text($0.name).tag(Optional($0.id)) }
-                }
-                if let volume = model.selected {
-                    GroupBox("ボリューム情報") {
-                        LabeledContent("名前", value: volume.name)
-                        LabeledContent("マウントパス", value: volume.mountPath)
-                        LabeledContent("容量", value: volume.formattedCapacity)
-                        LabeledContent("ファイルシステム", value: volume.fileSystem)
+            } else if let volume = model.selected {
+                HStack(alignment: .top, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Picker("外部ボリューム", selection: Binding(get: { model.selectedID }, set: { model.select($0) })) {
+                            ForEach(model.volumes) { Text($0.name).tag(Optional($0.id)) }
+                        }
+                        GroupBox("ボリューム情報") {
+                            LabeledContent("名前", value: volume.name)
+                            LabeledContent("マウントパス", value: volume.mountPath)
+                            LabeledContent("容量", value: volume.formattedCapacity)
+                            LabeledContent("ファイルシステム", value: volume.fileSystem)
+                        }
+                        Spacer(minLength: 0)
+                        HStack {
+                            Spacer()
+                            Button("安全にアンマウント") { model.unmount() }
+                                .buttonStyle(.borderedProminent)
+                                .disabled(!model.canUnmount || model.loading)
+                        }
                     }
+                    .frame(minWidth: 280, idealWidth: 320, maxWidth: 360)
+
                     GroupBox("利用プロセス (\(model.holders.count))") {
                         if model.holders.isEmpty {
                             Text("利用者ゼロを確認済みです。")
+                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                         } else {
                             List(model.holders) { holder in
                                 VStack(alignment: .leading) {
@@ -206,16 +392,55 @@ struct ContentView: View {
                                     }
                                 }
                             }
-                            .frame(minHeight: 170)
                         }
                     }
+                    .frame(maxWidth: .infinity, minHeight: 220)
+                }
+
+                GroupBox("検索") {
+                    TextField("ファイル名・フォルダー名（拡張子含む）", text: $model.searchText)
+                        .onChange(of: model.searchText) { _ in model.scheduleSearch() }
                     HStack {
+                        Toggle("隠しファイルを含める", isOn: $model.includeHidden)
+                            .toggleStyle(.checkbox)
+                            .onChange(of: model.includeHidden) { _ in model.scheduleSearch() }
+                        Toggle("パッケージ内部を含める", isOn: $model.includePackageContents)
+                            .toggleStyle(.checkbox)
+                            .onChange(of: model.includePackageContents) { _ in model.scheduleSearch() }
                         Spacer()
-                        Button("安全にアンマウント") { model.unmount() }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(!model.canUnmount || model.loading)
+                        Button("Finderで表示") { model.revealInFinder() }
+                            .disabled(model.selectedHitID == nil)
+                    }
+                    if model.searchHits.isEmpty {
+                        Text(model.searchStatus == .searching || model.searchStatus == .waiting ? "検索中…" : "検索結果はありません。")
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, minHeight: 180, maxHeight: .infinity, alignment: .topLeading)
+                    } else {
+                        List(selection: $model.selectedHitID) {
+                            ForEach(model.searchHits) { hit in
+                                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                    Image(systemName: hit.isDirectory ? "folder" : "doc")
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(hit.name)
+                                        Text(hit.path)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                .tag(Optional(hit.id))
+                            }
+                        }
+                        .frame(minHeight: 180, maxHeight: .infinity)
+                    }
+                    if !model.searchNote.isEmpty {
+                        Text(model.searchNote)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
+                .frame(maxHeight: .infinity)
             }
 
             if !model.message.isEmpty {
@@ -225,7 +450,7 @@ struct ContentView: View {
             }
         }
         .padding(20)
-        .frame(minWidth: 720, minHeight: 480)
+        .frame(minWidth: 920, minHeight: 680)
         .overlay { if model.loading { ProgressView() } }
         .task { model.refresh() }
         .confirmationDialog(
@@ -241,7 +466,7 @@ struct ContentView: View {
         } message: {
             if let pending {
                 Text(pending.1
-                     ? "\(pending.0.name) (PID \(pending.0.pid)) を強制終了します。未保存データの消失や処理の中断が起きる可能性があり、実行は利用者の責任です。"
+                     ? "\(pending.0.name) (PID \(pending.0.pid)) を強制終了します。未保存データの消失や処理の中断が起きる可能性があり、内容を確認したうえでご自身の判断で実行してください。"
                      : "\(pending.0.name) (PID \(pending.0.pid)) に通常終了を要求します。未保存データや開発中処理に影響する可能性があります。")
             }
         }
@@ -264,6 +489,24 @@ extension Notification.Name {
     static let ejectNyaShowTerms = Notification.Name("ejectNyaShowTerms")
 }
 
+struct CatSilhouette: Shape {
+    func path(in rect: CGRect) -> Path {
+        let w = rect.width
+        let h = rect.height
+        var path = Path()
+        path.addEllipse(in: CGRect(x: w * 0.14, y: h * 0.30, width: w * 0.72, height: h * 0.64))
+        path.move(to: CGPoint(x: w * 0.20, y: h * 0.42))
+        path.addLine(to: CGPoint(x: w * 0.24, y: h * 0.04))
+        path.addLine(to: CGPoint(x: w * 0.46, y: h * 0.34))
+        path.closeSubpath()
+        path.move(to: CGPoint(x: w * 0.80, y: h * 0.42))
+        path.addLine(to: CGPoint(x: w * 0.76, y: h * 0.04))
+        path.addLine(to: CGPoint(x: w * 0.54, y: h * 0.34))
+        path.closeSubpath()
+        return path
+    }
+}
+
 struct SafetySheet: View {
     @Environment(\.dismiss) private var dismiss
 
@@ -275,7 +518,7 @@ struct SafetySheet: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("・一括で全プロセスを終了する機能はありません。")
                     Text("・通常終了のあとに同じプロセスが残った場合だけ、強制終了を選べます。")
-                    Text("・強制終了やアンマウントは、未保存データの消失や処理停止の原因になります。実行は利用者の責任です。")
+                    Text("・強制終了やアンマウントは、未保存データの消失や処理停止の原因になります。内容を確認したうえで、ご自身の判断で実行してください。")
                     Text("・管理者権限への昇格は行いません。別ユーザーや保護されたプロセスは終了できない場合があります。")
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)

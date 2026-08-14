@@ -10,7 +10,7 @@ build_arch="$(uname -m)"
 cd "$project_dir"
 mkdir -p "$build_dir" "${project_dir}/.build/module-cache"
 CLANG_MODULE_CACHE_PATH="${project_dir}/.build/module-cache" swiftc -O -target "${build_arch}-apple-macosx13.0" -framework SwiftUI \
-  "$project_dir"/Sources/EjectNya/*.swift -o "$build_dir/EjectNya"
+  "$project_dir"/Sources/EjectNyaCore/*.swift "$project_dir"/Sources/EjectNya/*.swift -o "$build_dir/EjectNya"
 rm -rf "$app_dir"
 mkdir -p "$app_dir/Contents/MacOS" "$app_dir/Contents/Resources"
 cp "$build_dir/EjectNya" "$app_dir/Contents/MacOS/"
