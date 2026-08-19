@@ -1,14 +1,33 @@
 import Darwin
 import Foundation
+#if canImport(EjectNyaCore)
+import EjectNyaCore
+#endif
 
 enum SystemServices {
     static func volumes() throws -> [ExternalVolume] {
         let urls = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: [.volumeIsLocalKey], options: [.skipHiddenVolumes]) ?? []
+        var diskNames: [String: String] = [:]
         return try urls.compactMap { url in
             guard try url.resourceValues(forKeys: [.volumeIsLocalKey]).volumeIsLocal == true else { return nil }
             let result = try run("/usr/sbin/diskutil", ["info", "-plist", url.path])
             guard result.status == 0, let data = result.out.data(using: .utf8), let info = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any], (info["Internal"] as? Bool) == false, let path = info["MountPoint"] as? String, (info["Protocol"] as? String) != "Disk Image" else { return nil }
-            return ExternalVolume(id: (info["DeviceIdentifier"] as? String) ?? path, name: (info["VolumeName"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? URL(fileURLWithPath: path).lastPathComponent, mountPath: path, fileSystem: (info["FilesystemType"] as? String) ?? "不明", totalBytes: (info["TotalSize"] as? NSNumber)?.int64Value ?? 0)
+            let stores = ((info["APFSPhysicalStores"] as? [[String: Any]]) ?? []).compactMap { $0["APFSPhysicalStore"] as? String }
+            guard let physicalDiskID = DiskIdentifier.physicalDiskID(
+                deviceIdentifier: (info["DeviceIdentifier"] as? String) ?? "",
+                parentWholeDisk: info["ParentWholeDisk"] as? String,
+                apfsPhysicalStores: stores
+            ) else { return nil }
+            let physicalDiskName = try physicalDiskName(for: physicalDiskID, cache: &diskNames)
+            return ExternalVolume(
+                id: (info["DeviceIdentifier"] as? String) ?? path,
+                name: (info["VolumeName"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? URL(fileURLWithPath: path).lastPathComponent,
+                mountPath: path,
+                fileSystem: (info["FilesystemType"] as? String) ?? "不明",
+                totalBytes: (info["TotalSize"] as? NSNumber)?.int64Value ?? 0,
+                physicalDiskID: physicalDiskID,
+                physicalDiskName: physicalDiskName
+            )
         }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
@@ -31,6 +50,7 @@ enum SystemServices {
             case "f": descriptor = value
             case "n":
                 guard let pid, value == volume.mountPath || value.hasPrefix(volume.mountPath + "/") else { continue }
+                if name == "lsof" { continue }
                 let old = records[pid] ?? (name, user, [])
                 records[pid] = (old.name, old.user, old.reasons.union([HoldReason.from(descriptor)]))
             default: continue
@@ -74,6 +94,40 @@ enum SystemServices {
     static func unmount(_ volume: ExternalVolume) throws {
         let result = try run("/usr/sbin/diskutil", ["unmount", volume.mountPath])
         guard result.status == 0 else { throw NSError(domain: "EjectNya", code: Int(result.status), userInfo: [NSLocalizedDescriptionKey: result.err]) }
+    }
+
+    static func ejectPhysicalDisk(_ diskID: String) throws {
+        guard let whole = DiskIdentifier.wholeDisk(from: diskID), whole == diskID else {
+            throw NSError(domain: "EjectNya", code: 1, userInfo: [NSLocalizedDescriptionKey: "物理ディスク識別子が不正なため取り外しを中止しました。"])
+        }
+        let result = try run("/usr/sbin/diskutil", ["eject", whole])
+        guard result.status == 0 else { throw NSError(domain: "EjectNya", code: Int(result.status), userInfo: [NSLocalizedDescriptionKey: result.err]) }
+    }
+
+    static func timeMachineActivity() -> TimeMachineActivity {
+        do {
+            let result = try run("/usr/bin/tmutil", ["status", "-X"])
+            guard result.status == 0, let data = result.out.data(using: .utf8) else { return .unknown }
+            let plist = try PropertyListSerialization.propertyList(from: data, format: nil)
+            guard let info = plist as? [String: Any] else { return .unknown }
+            return VolumeEjectSafetyClassifier.parseTimeMachineStatus(info)
+        } catch {
+            return .unknown
+        }
+    }
+
+    private static func physicalDiskName(for diskID: String, cache: inout [String: String]) throws -> String {
+        if let cached = cache[diskID], !cached.isEmpty { return cached }
+        let result = try run("/usr/sbin/diskutil", ["info", "-plist", diskID])
+        guard result.status == 0, let data = result.out.data(using: .utf8), let info = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
+            cache[diskID] = diskID
+            return diskID
+        }
+        let name = (info["MediaName"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            ?? (info["IORegistryEntryName"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            ?? diskID
+        cache[diskID] = name
+        return name
     }
 
     private static func commandLines(for pids: [Int32]) throws -> [Int32: String] {

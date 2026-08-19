@@ -28,6 +28,10 @@ import EjectNyaCore
     private var searchGeneration = 0
 
     var selected: ExternalVolume? { volumes.first { $0.id == selectedID } }
+    var siblingVolumes: [ExternalVolume] {
+        guard let selected else { return [] }
+        return volumes.filter { $0.physicalDiskID == selected.physicalDiskID }
+    }
     var canUnmount: Bool { selectedID == inspectedID && holders.isEmpty }
 
     func canForce(_ holder: VolumeProcess) -> Bool {
@@ -115,7 +119,7 @@ import EjectNyaCore
     }
 
     func unmount() {
-        guard let selected else { return }
+        guard !loading, let selected else { return }
         loading = true
         Task {
             defer { loading = false }
@@ -141,6 +145,62 @@ import EjectNyaCore
                 message = "\(name) を安全にアンマウントしました。"
             } catch {
                 message = "アンマウントできません: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func ejectPhysicalDisk() {
+        guard !loading, let selected else { return }
+        let diskID = selected.physicalDiskID
+        let diskName = selected.physicalDiskName
+        let targets = volumes.filter { $0.physicalDiskID == diskID }
+        guard !targets.isEmpty else { return }
+        loading = true
+        Task {
+            defer { loading = false }
+            await cancelSearchAndWait()
+            let tm = await Task.detached { SystemServices.timeMachineActivity() }.value
+            if VolumeEjectSafetyClassifier.timeMachineBlocksEject(tm, volumeMountPaths: targets.map(\.mountPath)) {
+                await inspect()
+                switch tm {
+                case .backingUp:
+                    message = "Time Machine がこのディスクを使用しているため取り外しませんでした。"
+                default:
+                    message = "利用状況を確認できないため、このディスクは取り外しませんでした。"
+                }
+                return
+            }
+            let holdersOnDisk: [VolumeProcess]
+            do {
+                holdersOnDisk = try await collectHolders(for: targets)
+            } catch {
+                await inspect()
+                message = "利用状況を確認できないため、このディスクは取り外しませんでした。"
+                return
+            }
+            let safety = VolumeEjectSafetyClassifier.classify(processNames: holdersOnDisk.map(\.name))
+            guard VolumeEjectSafetyClassifier.shouldAttemptEject(safety) else {
+                await inspect()
+                message = inUseMessage(for: holdersOnDisk)
+                return
+            }
+            do {
+                try SystemServices.ejectPhysicalDisk(diskID)
+                volumes.removeAll { $0.physicalDiskID == diskID }
+                termAttempted = [:]
+                searchText = ""
+                clearSearchHits()
+                selectedID = volumes.first?.id
+                await inspect()
+                let names = targets.map(\.name).joined(separator: "、")
+                message = "\(diskName)（\(names)）を取り外しました。"
+            } catch {
+                await inspect()
+                if safety == .releasable {
+                    message = spotlightBusyEjectFailedMessage(for: holdersOnDisk, error: error)
+                } else {
+                    message = "取り外しできません: \(error.localizedDescription)"
+                }
             }
         }
     }
@@ -278,6 +338,37 @@ import EjectNyaCore
         searchStatus = .idle
     }
 
+    private func collectHolders(for volumes: [ExternalVolume]) async throws -> [VolumeProcess] {
+        var collected: [VolumeProcess] = []
+        var seen = Set<Int32>()
+        for volume in volumes {
+            let found = try await Task.detached { try SystemServices.holders(for: volume) }.value
+            for holder in found where seen.insert(holder.pid).inserted {
+                collected.append(holder)
+            }
+        }
+        return collected
+    }
+
+    private func inUseMessage(for holders: [VolumeProcess]) -> String {
+        let prefix = "このディスクは現在使用中のため取り外しませんでした。"
+        let names = Array(Set(holders.map(\.name).filter { !$0.isEmpty && $0 != "不明" })).sorted()
+        guard let first = names.first else { return prefix }
+        if names.count == 1 {
+            return prefix + "\(first) がこのボリュームを使用しています。"
+        }
+        return prefix + "\(names.joined(separator: "、")) がこのボリュームを使用しています。"
+    }
+
+    private func spotlightBusyEjectFailedMessage(for holders: [VolumeProcess], error: Error) -> String {
+        let names = Array(Set(holders.map(\.name).filter { VolumeEjectSafetyClassifier.isReleasable(processName: $0) })).sorted()
+        let detail = error.localizedDescription
+        if names.isEmpty {
+            return "Spotlight がこのディスクを使用しています。取り外しできません: \(detail)"
+        }
+        return "Spotlight がこのディスクを使用しています（\(names.joined(separator: "、"))）。取り外しできません: \(detail)"
+    }
+
     private func pruneTermAttempts() {
         let live = Dictionary(uniqueKeysWithValues: holders.map { ($0.pid, $0) })
         termAttempted = termAttempted.filter { pid, identity in
@@ -363,6 +454,16 @@ struct ContentView: View {
                             LabeledContent("マウントパス", value: volume.mountPath)
                             LabeledContent("容量", value: volume.formattedCapacity)
                             LabeledContent("ファイルシステム", value: volume.fileSystem)
+                        }
+                        GroupBox("このディスク") {
+                            LabeledContent("名前", value: volume.physicalDiskName)
+                            LabeledContent("識別子", value: volume.physicalDiskID)
+                            LabeledContent("対象ボリューム", value: model.siblingVolumes.map(\.name).joined(separator: "、"))
+                            HStack {
+                                Spacer()
+                                Button("一括解除") { model.ejectPhysicalDisk() }
+                                    .disabled(model.loading)
+                            }
                         }
                         Spacer(minLength: 0)
                         HStack {
@@ -517,6 +618,7 @@ struct SafetySheet: View {
             GroupBox("注意事項") {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("・一括で全プロセスを終了する機能はありません。")
+                    Text("・「一括解除」は、表示中の物理ディスクに属するボリュームだけを対象にします。使用中や確認できない場合は取り外しません。")
                     Text("・通常終了のあとに同じプロセスが残った場合だけ、強制終了を選べます。")
                     Text("・強制終了やアンマウントは、未保存データの消失や処理停止の原因になります。内容を確認したうえで、ご自身の判断で実行してください。")
                     Text("・管理者権限への昇格は行いません。別ユーザーや保護されたプロセスは終了できない場合があります。")

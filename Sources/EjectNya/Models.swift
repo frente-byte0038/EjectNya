@@ -3,6 +3,8 @@ import Foundation
 struct ExternalVolume: Identifiable, Hashable {
     let id, name, mountPath, fileSystem: String
     let totalBytes: Int64
+    let physicalDiskID: String
+    let physicalDiskName: String
     var formattedCapacity: String { ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file) }
 }
 
