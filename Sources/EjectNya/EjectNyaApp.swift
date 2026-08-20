@@ -6,7 +6,8 @@ struct EjectNyaApp: App {
         WindowGroup {
             ContentView()
         }
-        .windowResizability(.contentSize)
+        .defaultSize(width: 920, height: 680)
+        .windowResizability(.automatic)
         .commands {
             CommandGroup(replacing: .appInfo) {
                 Button("EjectNya について") {

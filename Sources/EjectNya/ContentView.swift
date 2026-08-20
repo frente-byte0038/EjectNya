@@ -418,32 +418,36 @@ struct ContentView: View {
         var id: String { rawValue }
     }
 
+    @Environment(\.colorScheme) private var colorScheme
     @StateObject private var model = DriveModel()
     @State private var pending: (VolumeProcess, Bool)?
     @State private var sheet: Sheet?
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack(spacing: 8) {
-                CatSilhouette()
-                    .fill(.primary)
-                    .frame(width: 22, height: 22)
-                    .accessibilityHidden(true)
-                Text("EjectNya").font(.title2.bold())
-                Spacer()
-                Button("安全について") { sheet = .safety }
-                Button("再読み込み") { model.refresh() }.disabled(model.loading)
-            }
+    private var palette: AppPalette { .make(colorScheme) }
 
-            if model.volumes.isEmpty {
-                VStack(spacing: 10) {
-                    Image(systemName: "externaldrive").font(.largeTitle)
-                    Text("外部ボリュームなし").font(.headline)
-                    Text("USB ストレージ、SD カードなどを接続して再読み込みしてください。")
-                        .foregroundStyle(.secondary)
+    var body: some View {
+        ScrollView(.vertical, showsIndicators: true) {
+            VStack(alignment: .leading, spacing: 16) {
+                HStack(spacing: 8) {
+                    CatSilhouette()
+                        .fill(palette.heading)
+                        .frame(width: 22, height: 22)
+                        .accessibilityHidden(true)
+                    Text("EjectNya").font(.title2.bold()).foregroundStyle(palette.heading)
+                    Spacer()
+                    Button("安全について") { sheet = .safety }
+                    Button("再読み込み") { model.refresh() }.disabled(model.loading)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if let volume = model.selected {
+
+                if model.volumes.isEmpty {
+                    VStack(spacing: 10) {
+                        Image(systemName: "externaldrive").font(.largeTitle).foregroundStyle(palette.heading)
+                        Text("外部ボリュームなし").font(.headline).foregroundStyle(palette.heading)
+                        Text("USB ストレージ、SD カードなどを接続して再読み込みしてください。")
+                            .foregroundStyle(palette.secondaryText)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 360)
+                } else if let volume = model.selected {
                 HStack(alignment: .top, spacing: 16) {
                     VStack(alignment: .leading, spacing: 12) {
                         Picker("外部ボリューム", selection: Binding(get: { model.selectedID }, set: { model.select($0) })) {
@@ -455,43 +459,59 @@ struct ContentView: View {
                             LabeledContent("容量", value: volume.formattedCapacity)
                             LabeledContent("ファイルシステム", value: volume.fileSystem)
                         }
+                        .labeledContentStyle(AppGroupedLabeledContentStyle())
                         GroupBox("このディスク") {
                             LabeledContent("名前", value: volume.physicalDiskName)
                             LabeledContent("識別子", value: volume.physicalDiskID)
                             LabeledContent("対象ボリューム", value: model.siblingVolumes.map(\.name).joined(separator: "、"))
-                            HStack {
-                                Spacer()
-                                Button("一括解除") { model.ejectPhysicalDisk() }
-                                    .disabled(model.loading)
-                            }
                         }
-                        Spacer(minLength: 0)
+                        .labeledContentStyle(AppGroupedLabeledContentStyle())
                         HStack {
                             Spacer()
                             Button("安全にアンマウント") { model.unmount() }
-                                .buttonStyle(.borderedProminent)
+                                .buttonStyle(AppProminentButtonStyle())
                                 .disabled(!model.canUnmount || model.loading)
                         }
+                        .padding(.top, 4)
                     }
                     .frame(minWidth: 280, idealWidth: 320, maxWidth: 360)
 
                     GroupBox("利用プロセス (\(model.holders.count))") {
-                        if model.holders.isEmpty {
-                            Text("利用者ゼロを確認済みです。")
-                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                        } else {
-                            List(model.holders) { holder in
-                                VStack(alignment: .leading) {
-                                    Text("\(holder.name) (PID \(holder.pid))").font(.headline)
-                                    Text("ユーザー: \(holder.user)　保持理由: \(holder.reasonText)")
-                                    Text(holder.command).font(.caption.monospaced())
-                                    HStack {
-                                        Button("通常終了") { pending = (holder, false) }
-                                        Button("強制終了") { pending = (holder, true) }
-                                            .tint(.red)
-                                            .disabled(!model.canForce(holder))
+                        VStack(alignment: .leading, spacing: 8) {
+                            if model.holders.isEmpty {
+                                Text("利用者ゼロを確認済みです。")
+                                    .foregroundStyle(palette.secondaryText)
+                                    .frame(maxWidth: .infinity, minHeight: 180, alignment: .topLeading)
+                                    .padding(8)
+                                    .appInsetWell(palette)
+                            } else {
+                                List(model.holders) { holder in
+                                    VStack(alignment: .leading) {
+                                        Text("\(holder.name) (PID \(holder.pid))")
+                                            .font(.headline)
+                                            .foregroundStyle(palette.heading)
+                                        Text("ユーザー: \(holder.user)　保持理由: \(holder.reasonText)")
+                                            .foregroundStyle(palette.primaryText)
+                                        Text(holder.command)
+                                            .font(.caption.monospaced())
+                                            .foregroundStyle(palette.secondaryText)
+                                        HStack {
+                                            Button("通常終了") { pending = (holder, false) }
+                                            Button("強制終了") { pending = (holder, true) }
+                                                .tint(.red)
+                                                .disabled(!model.canForce(holder))
+                                        }
                                     }
+                                    .listRowBackground(palette.insetBackground)
                                 }
+                                .frame(minHeight: 180)
+                                .scrollContentBackground(.hidden)
+                                .appInsetWell(palette)
+                            }
+                            HStack {
+                                Spacer()
+                                Button("一括解除") { model.ejectPhysicalDisk() }
+                                    .disabled(model.loading)
                             }
                         }
                     }
@@ -499,8 +519,16 @@ struct ContentView: View {
                 }
 
                 GroupBox("検索") {
-                    TextField("ファイル名・フォルダー名（拡張子含む）", text: $model.searchText)
-                        .onChange(of: model.searchText) { _ in model.scheduleSearch() }
+                    TextField(
+                        "",
+                        text: $model.searchText,
+                        prompt: Text("ファイル名・フォルダー名（拡張子含む）")
+                            .foregroundColor(palette.placeholder)
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    .foregroundStyle(palette.primaryText)
+                    .accessibilityLabel("ファイル名・フォルダー名（拡張子含む）")
+                    .onChange(of: model.searchText) { _ in model.scheduleSearch() }
                     HStack {
                         Toggle("隠しファイルを含める", isOn: $model.includeHidden)
                             .toggleStyle(.checkbox)
@@ -514,44 +542,55 @@ struct ContentView: View {
                     }
                     if model.searchHits.isEmpty {
                         Text(model.searchStatus == .searching || model.searchStatus == .waiting ? "検索中…" : "検索結果はありません。")
-                            .foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, minHeight: 180, maxHeight: .infinity, alignment: .topLeading)
+                            .foregroundStyle(palette.secondaryText)
+                            .frame(maxWidth: .infinity, minHeight: 180, alignment: .topLeading)
+                            .padding(8)
+                            .appInsetWell(palette)
                     } else {
                         List(selection: $model.selectedHitID) {
                             ForEach(model.searchHits) { hit in
                                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                                     Image(systemName: hit.isDirectory ? "folder" : "doc")
+                                        .foregroundStyle(palette.secondaryText)
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(hit.name)
+                                            .foregroundStyle(palette.primaryText)
                                         Text(hit.path)
                                             .font(.caption)
-                                            .foregroundStyle(.secondary)
+                                            .foregroundStyle(palette.secondaryText)
                                             .lineLimit(1)
                                     }
                                 }
                                 .tag(Optional(hit.id))
+                                .listRowBackground(
+                                    model.selectedHitID == hit.id ? palette.selection : palette.insetBackground
+                                )
                             }
                         }
-                        .frame(minHeight: 180, maxHeight: .infinity)
+                        .scrollContentBackground(.hidden)
+                        .frame(minHeight: 180)
+                        .appInsetWell(palette)
                     }
                     if !model.searchNote.isEmpty {
                         Text(model.searchNote)
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(palette.secondaryText)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
-                .frame(maxHeight: .infinity)
             }
 
             if !model.message.isEmpty {
                 Text(model.message)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(palette.secondaryText)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            }
+            .padding(20)
+            .frame(minWidth: 920, maxWidth: .infinity, alignment: .topLeading)
         }
-        .padding(20)
-        .frame(minWidth: 920, minHeight: 680)
+        .frame(minWidth: 920, maxWidth: .infinity, minHeight: 480, maxHeight: .infinity)
+        .appThemedChrome(palette)
         .overlay { if model.loading { ProgressView() } }
         .task { model.refresh() }
         .confirmationDialog(
@@ -610,11 +649,14 @@ struct CatSilhouette: Shape {
 
 struct SafetySheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+    private var palette: AppPalette { .make(colorScheme) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("安全について").font(.title2.bold())
+            Text("安全について").font(.title2.bold()).foregroundStyle(palette.heading)
             Text("EjectNya は、外部ボリュームを使っているプロセスを確認し、利用者の判断で終了・アンマウントするためのツールです。")
+                .foregroundStyle(palette.primaryText)
             GroupBox("注意事項") {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("・一括で全プロセスを終了する機能はありません。")
@@ -629,7 +671,7 @@ struct SafetySheet: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("利用プロセスの情報が不足する場合は、システム設定で EjectNya にフルディスクアクセスを許可してください。")
                     Text("システム設定 → プライバシーとセキュリティ → フルディスクアクセス")
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(palette.secondaryText)
                     Button("フルディスクアクセスの設定を開く") {
                         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
                             NSWorkspace.shared.open(url)
@@ -645,22 +687,25 @@ struct SafetySheet: View {
         }
         .padding(20)
         .frame(width: 560)
+        .appThemedChrome(palette)
     }
 }
 
 struct AboutSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
     var openTerms: () -> Void
+    private var palette: AppPalette { .make(colorScheme) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("EjectNya について").font(.title2.bold())
+            Text("EjectNya について").font(.title2.bold()).foregroundStyle(palette.heading)
             LabeledContent("バージョン", value: "\(AppInfo.version) (\(AppInfo.build))")
             LabeledContent("著作権", value: AppInfo.copyright)
             Text("外部ドライブを安全に取り出すためのプロセス確認ツールです。")
-                .foregroundStyle(.secondary)
+                .foregroundStyle(palette.secondaryText)
             Text("再配布は禁止です。公式配布ページからの入手に限定します。")
-                .foregroundStyle(.secondary)
+                .foregroundStyle(palette.secondaryText)
             HStack {
                 Button("利用条件を表示") { openTerms() }
                 Spacer()
@@ -669,18 +714,22 @@ struct AboutSheet: View {
         }
         .padding(20)
         .frame(width: 480)
+        .appThemedChrome(palette)
     }
 }
 
 struct TermsSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+    private var palette: AppPalette { .make(colorScheme) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("利用条件").font(.title2.bold())
+            Text("利用条件").font(.title2.bold()).foregroundStyle(palette.heading)
             ScrollView {
                 Text(AppInfo.termsText)
                     .font(.body.monospaced())
+                    .foregroundStyle(palette.primaryText)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .textSelection(.enabled)
             }
@@ -691,5 +740,6 @@ struct TermsSheet: View {
         }
         .padding(20)
         .frame(width: 620, height: 420)
+        .appThemedChrome(palette)
     }
 }
